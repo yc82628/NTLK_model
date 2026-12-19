@@ -1,10 +1,15 @@
 # Steam NLP Pipeline — Dependencies
 # Install with: pip install -r requirements.txt
 #
-# IMPORTANT: Install PyTorch separately FIRST using the command
-# from https://pytorch.org/get-started/locally/ for your CUDA version.
-# Example for CUDA 12.1 (check your version with: nvidia-smi):
-#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# IMPORTANT: Install PyTorch separately FIRST, matching your machine
+# (https://pytorch.org/get-started/locally/):
+#   NVIDIA GPU (check CUDA with nvidia-smi), e.g. CUDA 12.1:
+#     pip install torch --index-url https://download.pytorch.org/whl/cu121
+#   No NVIDIA GPU (Windows/Linux): the CPU build is ~4x smaller to download
+#     pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   Mac (Apple silicon GPU support included):
+#     pip install torch
+# Then `python hardware.py` shows the memory profile and device main.py will use.
 #
 # Then install everything else below:
 
@@ -32,3 +37,4 @@ hdbscan>=0.8.33
 kaggle>=1.5.16
 python-dotenv>=1.0.0
 tqdm>=4.66.0
+psutil>=5.9.0       # per-step RAM reporting (memlog.py)

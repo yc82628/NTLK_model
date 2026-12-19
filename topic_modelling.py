@@ -10,6 +10,10 @@ MEMORY NOTES
   cheap 1-D membership strength (probabilities_) instead.
 - Sentence embeddings are computed ONCE for the whole corpus and reused across
   the stability runs + the final run (was one full re-embedding per run).
+- Low-memory profiles (hardware.py) fit the final model on a random subset of
+  config.BERTOPIC_FIT_SIZE reviews and assign every other review to a topic
+  with transform() (UMAP projection + HDBSCAN approximate_predict). UMAP's
+  nearest-neighbour search is the step whose memory grows with the corpus.
 
 COHERENCE NOTE
 --------------
@@ -22,9 +26,10 @@ scoring. See the write-up caveat in the chat if the LDA-vs-BERTopic coherence
 comparison is a headline result.
 """
 
+import gc
+
 import numpy as np
 import pandas as pd
-import torch
 from bertopic import BERTopic
 from gensim.corpora import Dictionary
 from gensim.models.coherencemodel import CoherenceModel
@@ -35,8 +40,14 @@ from sklearn.feature_extraction.text import CountVectorizer
 from umap import UMAP
 
 import config
+import hardware
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# [SPEED] gensim's c_v defaults to one worker process per CPU core. On Windows
+# each worker is *spawned* and re-imports main.py's whole import tree (torch,
+# transformers, BERTopic), which made every coherence call take minutes —
+# ~10 min per K in the LDA sweep. Single-process scoring gives the identical
+# score and measured 5x faster even outside the pipeline (6s vs 34s per K).
+COHERENCE_PROCESSES = 1
 
 
 def _coherence_cv(top_words: dict, clean_texts: list) -> float:
@@ -58,7 +69,7 @@ def _coherence_cv(top_words: dict, clean_texts: list) -> float:
         return 0.0
     return CoherenceModel(
         topics=words_list, texts=clean_texts,
-        dictionary=gensim_dict, coherence="c_v",
+        dictionary=gensim_dict, coherence="c_v", processes=COHERENCE_PROCESSES,
     ).get_coherence()
 
 
@@ -85,15 +96,17 @@ def run_lda(df: pd.DataFrame):
                      getattr(config, "LDA_K_STEP", 1))
     for k in k_values:
         lda = LatentDirichletAllocation(
-            n_components=k, random_state=config.RANDOM_STATE, n_jobs=-1
+            n_components=k, random_state=config.RANDOM_STATE, n_jobs=config.N_JOBS
         )
-        dist = lda.fit_transform(dtm)
+        with hardware.lean_workers():      # [MEM] ~0.15 GB per worker, not 0.64
+            dist = lda.fit_transform(dtm)
         topic_words = [
             [vocab[i] for i in comp.argsort()[:-11:-1]]
             for comp in lda.components_
         ]
         cm = CoherenceModel(
-            topics=topic_words, texts=texts, dictionary=gensim_dict, coherence="c_v"
+            topics=topic_words, texts=texts, dictionary=gensim_dict, coherence="c_v",
+            processes=COHERENCE_PROCESSES,
         )
         score = cm.get_coherence()
         scores[k] = score
@@ -108,14 +121,25 @@ def run_lda(df: pd.DataFrame):
     return best_model, vec, best_k, best_score, best_words, scores
 
 
-def _run_bertopic_once(docs, embeddings, clean_texts, seed):
-    """Single BERTopic run using precomputed embeddings for a given seed."""
+def _run_bertopic_once(docs, embeddings, clean_texts, seed, fit_size=None):
+    """
+    Single BERTopic run using precomputed embeddings for a given seed.
+    fit_size: fit on that many random docs and assign the rest with
+    transform() (low-memory profiles); None fits on all docs.
+    """
     umap_model = UMAP(
         n_neighbors=15, n_components=5, min_dist=0.0,
         metric="cosine", random_state=seed,
+        low_memory=config.UMAP_LOW_MEMORY,
     )
+    # A topic needs BERTOPIC_MIN_CLUSTER_SIZE reviews (0.1% of a 50k corpus).
+    # When fitting on a subset, scale it down to the same share; a fixed 50
+    # on a 15k fit merged small topics (52 topics instead of 142, on 2019).
+    min_cluster = config.BERTOPIC_MIN_CLUSTER_SIZE
+    if fit_size and len(docs) > fit_size:
+        min_cluster = max(10, round(min_cluster * fit_size / len(docs)))
     hdbscan_model = HDBSCAN(
-        min_cluster_size=50, metric="euclidean", prediction_data=True
+        min_cluster_size=min_cluster, metric="euclidean", prediction_data=True
     )
     topic_model = BERTopic(
         umap_model=umap_model,
@@ -125,7 +149,16 @@ def _run_bertopic_once(docs, embeddings, clean_texts, seed):
         calculate_probabilities=False,   # [MEM] the big BERTopic time/memory sink
         verbose=False,
     )
-    topics, _ = topic_model.fit_transform(docs, embeddings=embeddings)
+    if fit_size and len(docs) > fit_size:
+        fit_idx = np.random.RandomState(seed).choice(len(docs), fit_size,
+                                                     replace=False)
+        topic_model.fit([docs[i] for i in fit_idx], embeddings=embeddings[fit_idx])
+        # transform() returns HDBSCAN membership strengths when
+        # calculate_probabilities=False: the same measure as probabilities_
+        topics, strength = topic_model.transform(docs, embeddings=embeddings)
+    else:
+        topics, _ = topic_model.fit_transform(docs, embeddings=embeddings)
+        strength = getattr(topic_model.hdbscan_model, "probabilities_", None)
 
     topic_info = topic_model.get_topic_info()
     top_words = {
@@ -137,7 +170,6 @@ def _run_bertopic_once(docs, embeddings, clean_texts, seed):
     coherence = _coherence_cv(top_words, clean_texts)
     outlier_pct = (np.array(topics) == -1).mean() * 100
     # confidence = HDBSCAN membership strength (cheap, replaces the dense matrix)
-    strength = getattr(topic_model.hdbscan_model, "probabilities_", None)
     return topic_model, topics, strength, coherence, top_words, outlier_pct
 
 
@@ -146,13 +178,18 @@ def run_bertopic_with_stability_check(df: pd.DataFrame):
     Embed the corpus once, run BERTopic on several seeded subsamples to report
     coherence stability (mean ± std), then one final run on the full corpus.
     """
-    print(f"[BERTopic] Embedding corpus once with {config.EMBED_MODEL}...")
-    embedder = SentenceTransformer(config.EMBED_MODEL, device=DEVICE)
+    import sentiment                       # device choice lives there
+    device = sentiment.get_device()
+    print(f"[BERTopic] Embedding corpus once with {config.EMBED_MODEL} on {device}...")
+    embedder = SentenceTransformer(config.EMBED_MODEL, device=device)
     docs_all = df["bert_text"].tolist()
     clean_all = [t.split() for t in df["clean_text"]]
     all_emb = embedder.encode(
-        docs_all, batch_size=64, show_progress_bar=True, convert_to_numpy=True
+        docs_all, batch_size=config.EMBED_BATCH_SIZE, show_progress_bar=True,
+        convert_to_numpy=True,
     )
+    del embedder                           # [MEM] not needed after encoding
+    gc.collect()
 
     print(f"[BERTopic] Running {config.BERTOPIC_N_RUNS}x stability check...")
     sub_size = min(config.BERTOPIC_RUN_SIZE, len(df))
@@ -172,9 +209,14 @@ def run_bertopic_with_stability_check(df: pd.DataFrame):
     print(f"[BERTopic] Stability — mean={np.mean(run_scores):.4f}  "
           f"std={np.std(run_scores):.4f}")
 
-    print("[BERTopic] Running final full-corpus model...")
+    fit_size = config.BERTOPIC_FIT_SIZE
+    if fit_size and len(docs_all) > fit_size:
+        print(f"[BERTopic] Final model: fitted on {fit_size:,} reviews, "
+              f"all {len(docs_all):,} assigned to topics (low-memory profile)")
+    else:
+        print("[BERTopic] Running final full-corpus model...")
     topic_model, topics, strength, coherence, top_words, outlier_pct = _run_bertopic_once(
-        docs_all, all_emb, clean_all, config.RANDOM_STATE
+        docs_all, all_emb, clean_all, config.RANDOM_STATE, fit_size=fit_size
     )
     df["bertopic_topic"] = topics
     df["bertopic_confidence"] = strength if strength is not None else 0.0

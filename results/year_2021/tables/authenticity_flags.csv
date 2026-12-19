@@ -1,0 +1,7 @@
+flag,description,n_reviews,pct_of_corpus,available
+flag_copypasta,Duplicated text across multiple games (likely meme),50,0.89,True
+flag_coordinated_duplicate,Duplicated text on a single game,5,0.09,True
+flag_free_copy,Review copy received free,202,3.61,True
+flag_near_zero_playtime,Long review at near-zero playtime,17,0.3,True
+flag_joke_review,Voted mostly 'funny' rather than 'helpful',2,0.04,True
+flag_self_promotion,"Links to a video, stream, Discord or curator page",10,0.18,True

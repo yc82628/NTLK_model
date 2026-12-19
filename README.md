@@ -11,17 +11,176 @@ screening.
 
 ```bash
 venv\Scripts\activate        # Windows
-python main.py
+python split_by_year.py      # once (~2 min): yearly files in data/yearly/
+python main.py --year 2019   # one year  -> results/year_2019/
+python run_years.py          # every year, one after another -> results/yearly_summary.csv
+python main.py               # or: sample from the full CSV -> results/
 ```
-First run reads the full 8 GB CSV (~1–2 hours). **Later runs load from cache in
-seconds** — see *Caching* below.
+A full run takes ~25 min on an RTX 5070 Laptop and peaks at ~4.5 GB RAM.
+Samples are cached, so a repeat run skips data loading — see *Caching* below.
+
+---
+
+## Running on other machines (8 GB RAM, no GPU, Mac)
+
+`main.py` now checks the machine before it starts and picks settings that fit:
+
+```bash
+python hardware.py                              # what it detected, which profile
+python main.py --year 2019                      # automatic
+python main.py --year 2019 --profile low        # force the 8 GB profile
+python main.py --year 2019 --max-ram 3          # or: the profile for a 3 GB budget
+python main.py --year 2019 --device cpu         # ignore the GPU
+python main.py --year 2019 --model results/year_2019/models/distilbert_final
+```
+
+**Memory profile** (from a RAM budget: half the total RAM, or 75% of the free
+RAM if that is less)
+
+| Profile | RAM budget | Machine | What changes |
+|---|---|---|---|
+| `full` | ≥ 7 GB | 16 GB+ | nothing: the settings used for all results so far |
+| `standard` | 4–7 GB | ~12 GB | BERTopic fitted on 25k reviews, the rest assigned; lean UMAP |
+| `low` | < 4 GB | 8 GB | as standard with a 15k fit, 2 BERTopic stability runs, 2 LDA workers, LDA tests K = 5, 8, … 20 |
+
+The sample, cleaning and DistilBERT training are identical in every profile,
+so sentiment results compare across machines. Only the topic models are
+approximated in `standard`/`low`.
+
+**Compute device**: NVIDIA GPU (`cuda`), Apple-silicon GPU (`mps`) or CPU.
+GPUs under 6 GB train with batch 8 × 2 accumulation steps (under 4 GB: 4 × 4),
+the same effective batch of 16. On a CPU, full fine-tuning would take hours, so
+it trains on 8,000 reviews for one epoch at 128 tokens; or train once on a GPU
+machine and copy `results/…/models/distilbert_final` (~255 MB, saved after
+every training run) to the CPU machine and pass `--model`.
+
+**Measured on 2019** (50k reviews, same laptop; `low` runs capped at 4 GB by a
+watchdog that kills the run above the limit, standing in for an 8 GB machine)
+
+| Run | Peak RAM | Time | DistilBERT F1 | ROC-AUC |
+|---|---|---|---|---|
+| Before (old code), GPU | 6.2 GB | 25.4 min | 0.883 | 0.975 |
+| `full`, GPU | **4.5 GB** | 24.4 min | 0.884 | 0.977 |
+| `low`, GPU | **3.6 GB** | 19.5 min | 0.879 | 0.975 |
+| `low`, CPU only (trains on 8k reviews) | **3.5 GB** | 41.2 min | 0.818 | 0.949 |
+| `low`, CPU only, reusing the GPU-trained model | **2.2 GB** | 31.8 min | 0.884 | 0.977 |
+| `split_by_year.py --low-memory` | **1.5 GB** (was 4.8) | 1.5 min | same 21,747,371 rows | |
+
+- The `full` saving needs no trade-off: LDA worker processes each loaded
+  PyTorch (0.64 GB) only because sklearn copies the parent's warning filters
+  to its workers and one filter refers to a PyTorch warning class.
+  `hardware.lean_workers()` passes only Python's built-in filters, so a worker
+  now costs 0.15 GB. LDA and BERTopic topics and all scores are unchanged.
+- `low` vs `full` DistilBERT F1 (0.879 vs 0.884) is run-to-run training
+  variation: training is identical in both profiles.
+- CPU-only training loses accuracy (F1 0.818) but still beats VADER (0.678)
+  by a wide margin. Reusing a GPU-trained model loses nothing: same F1 as on
+  the GPU, scoring 50k reviews in 15 min on 8 CPU cores.
+- BERTopic in `low` (fitted on 15k): 137 topics, 41% outliers, C_v 0.649 vs
+  142 topics, 37% outliers, C_v 0.676 in `full`. The minimum topic size scales
+  with the subset (50 → 15); a fixed 50 had merged them into 52 topics.
+- `split_by_year.py` switches to 16 MB blocks and 50k-row buffers when the RAM
+  budget is under 7 GB (or with `--low-memory`).
+- Not tested here: Apple `mps` and a real 8 GB machine (the 4 GB watchdog
+  stands in for one). The OS and other apps need the rest of the RAM.
+
+---
+
+## Yearly data and extra noise checks (preprocessing v3)
+
+**Yearly files** (`split_by_year.py`, run once)
+- Splits the 8 GB / 21.7M-row CSV by the year each review was written into
+  compressed Parquet: `data/yearly/year=2019/lang=english/part-000.parquet`
+  (and `lang=other`), 2.8 GB in total, with row counts in `manifest.json`.
+  Takes ~2 min and peaks at ~4.8 GB RAM (1.5 GB with `--low-memory`, chosen
+  automatically on machines with less RAM). All rows are kept (checked against the
+  CSV's own index), and parsing matches pandas exactly.
+- `python main.py --year 2019` reads only that year's English file (184 MB for
+  2019). Building a 50k sample: **145 s from the CSV → 5.6 s from the yearly
+  file**. Modelling time is unchanged: a year still gives a 50k sample.
+- Outputs go to `results/year_<YEAR>/`, so years never overwrite each other.
+- `python run_years.py [years…]` runs years one after another, each in its own
+  process, and writes `results/yearly_summary.csv` (F1, accuracy, AUC, noise,
+  time, peak RAM per year). `--collect` rebuilds it from the logs.
+- Small years can't fill 50k: the sampler then keeps as many genres as still
+  give `MIN_SAMPLE_SIZE` (5,000) reviews, equal per genre. 2011 supports only
+  one genre; 2010 (440 usable reviews) is skipped.
+- A run warns when its test set has fewer than `MIN_TEST_NEGATIVES` (50)
+  "not recommended" reviews: macro F1 is then meaningless. 2011–2013 hit this
+  (29, 2 and 48 negatives; 2012's model called every review positive).
+- Results, 2014–2021: DistilBERT macro F1 0.80–0.89 and ROC-AUC 0.96–0.98 every
+  year; VADER F1 0.51–0.71. Lower-F1 years (2014, 2016) have the fewest
+  negative reviews, not weaker classification: their accuracy is the highest.
+
+**More noise checks** (`text_cleaning.py`, flagged, not deleted)
+- `non_english_latin`: Spanish, Portuguese, German, French, … tagged "english".
+  Flagged when another language has ≥ 3 common function words and more than
+  2× as many as English (NLTK stopword lists for 14 languages). Every sampled
+  hit was genuinely non-English; English "Pros + … Cons -" lists pass.
+- `keyboard_mash`: ≥ 30% of tokens look like mashing ("gdfgdfgd", "efe1f65").
+- `duplicate_copy`: identical text seen earlier in the sample; the first copy
+  is kept. (The authenticity screen still sees every copy.)
+- On the 50k all-years sample this raises flagged reviews from 159 to 282
+  (0.56%); 2019: 305 (0.61%).
+- New authenticity flag `flag_self_promotion` (links to a video, stream,
+  Discord or curator page, 0.39%). Not noise: these reviews are usually genuine.
+
+---
+
+## Noise reduction & speed (preprocessing v2)
+
+**Noise reduction** (`text_cleaning.py`)
+- The old Stream B regex destroyed signal: `10/10` → `10 10`, `don’t` → `don t`,
+  Unicode "fancy" text deleted, and Steam checkbox templates lost *which* box
+  was ticked. The new cleaner keeps ratings, negations, emoticons and case. It
+  drops unticked template options, strips BBCode, ASCII/braille art and links,
+  removes struck-out (retracted) text, and collapses spam ("!!!!!!", "yes yes yes…").
+- Reviews with no usable English text (Cyrillic tagged "english", pure ASCII art,
+  repetition spam) are **flagged, not deleted** (`is_noise`, `noise_reason`). They
+  are left out of DistilBERT training, VADER tuning, headline metrics and
+  divergence rates, but kept for the authenticity screen.
+- **Head+tail truncation:** reviews over 256 tokens keep their opening *and*
+  ending, because the verdict is often last.
+- `sentiment_metrics.csv` now has a `subset` column: `clean` (headline) and `all`.
+
+**Speed**
+- Inference sorts reviews by length so batches barely pad, uses fp16 autocast,
+  and runs **once** (the test set used to be scored a second time).
+- VADER scores each review once (tuning reuses the scores).
+- Training batches reviews of similar length together (`LengthGroupedSampler`).
+- Cleaning changes rebuild only the preprocessed cache (`PREPROCESS_VERSION`),
+  never the CSV pass.
+
+**Memory** (target: runs on a 16 GB machine)
+- `N_JOBS = 4` in `config.py` caps parallel worker processes. Each worker holds
+  its own copy of the data: with one per core (16) the LDA step alone used
+  ~11 GB, with 4 it uses ~3.7 GB. Use 2 on an 8 GB machine (untested).
+- Topic coherence is scored in one process (`COHERENCE_PROCESSES = 1` in
+  `topic_modelling.py`): gensim's default started a new process per core for
+  every score, about 10 minutes per LDA topic count inside the pipeline.
+- Inference batches are capped by tokens (`PREDICT_MAX_TOKENS`), not by number
+  of reviews: GPU memory peaks at ~1 GB. Do **not** add
+  `torch.cuda.empty_cache()` after training: on Windows it made later large
+  batches ~5× slower.
+- Every step now logs its time and peak RAM (`memlog.py`, needs `psutil`), with
+  a summary table at the end of the run.
+
+**Measured** (50k reviews, RTX 5070 Laptop, 32 GB RAM, retrained model):
+
+| | Before | After |
+|---|---|---|
+| Full run | 3 h+ (projected; stopped during LDA) | 26 min |
+| Peak RAM | 38.7 GB when stopped | 6.3 GB |
+| Scoring 50k reviews | 98 s × 2 passes | 25 s, one pass |
+| Test macro-F1 (all 9,743) | 0.891 | 0.899 |
+| F1, longest 20% of reviews | 0.863 | 0.890 |
 
 ---
 
 ## What changed from the original version
 
 **Crash and correctness fixes**
-- **Memory-safe loading.** `preprocessing.py` streams the ~8 GB / 48M-row CSV in
+- **Memory-safe loading.** `preprocessing.py` streams the ~8 GB / 21.7M-row CSV in
   chunks and caps the working set at `POOL_CAP`, instead of loading it all at
   once (the original out-of-memory crash).
 - **Fixed a silent VADER bug** in `main.py` that evaluated VADER against the
@@ -58,15 +217,16 @@ seconds** — see *Caching* below.
 
 ## Caching (important)
 
-Reading and filtering 48M rows takes 1–2 hours and produces **the same result
-every time** for a given config. So it is cached.
+Reading and filtering the CSV (~2.5 min) or a yearly file (~6 s) produces **the
+same result every time** for a given config. So it is cached.
 
 - Run 1: reads the CSV, writes `./cache/sample_<key>.pkl` and
   `./cache/preprocessed_<key>.pkl`
 - Run 2+: loads those in seconds (look for `[CACHE] Loaded ...`)
 
 The cache key is a hash of `SAMPLE_SIZE`, `MIN_REVIEW_LEN`, `ENGLISH_ONLY`,
-`POOL_CAP` and `RANDOM_STATE`. **Change any of them and the cache rebuilds
+`POOL_CAP`, `RANDOM_STATE` and `YEAR` (the cleaned-text cache also includes
+`PREPROCESS_VERSION`). **Change any of them and the cache rebuilds
 automatically** — a stale cache cannot silently feed wrong data into results.
 
 Force a fresh read by deleting `./cache/` or setting `USE_CACHE = False`.
@@ -74,9 +234,10 @@ Force a fresh read by deleting `./cache/` or setting `USE_CACHE = False`.
 ---
 
 ## Prerequisites
-- NVIDIA GPU with drivers installed (verify: `nvidia-smi`). CPU works but
-  DistilBERT training takes **hours instead of minutes**.
-- Python 3.10 or 3.11 (3.12 can break some ML libraries)
+- An NVIDIA GPU is fastest (verify: `nvidia-smi`), but not required: a
+  CPU-only or Mac machine with 8 GB RAM works too (see *Running on other
+  machines*).
+- Python 3.11 or newer (tested on 3.13)
 - VS Code with the Python extension
 - A free Kaggle account
 - ~15 GB free disk (3 GB download + 8 GB extracted + cache + model checkpoint)
@@ -100,21 +261,26 @@ In VS Code: `Ctrl+Shift+P` → "Python: Select Interpreter" → the one in `./ve
 
 ---
 
-## Step 2 — Install PyTorch with CUDA FIRST (before requirements.txt)
+## Step 2 — Install PyTorch FIRST (before requirements.txt)
 
-Check your CUDA version (top-right of `nvidia-smi` output), then get the exact
-command from https://pytorch.org/get-started/locally/. Example for CUDA 12.1:
+NVIDIA GPU: check your CUDA version (top-right of `nvidia-smi` output), then get
+the exact command from https://pytorch.org/get-started/locally/. Example for
+CUDA 12.1:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu121
 ```
 
+No NVIDIA GPU: `pip install torch --index-url https://download.pytorch.org/whl/cpu`
+(Windows/Linux) or `pip install torch` (Mac), then skip `check_gpu.py` and run
+`python hardware.py` to see the settings the pipeline will use.
+
 **Verify before continuing:**
 ```bash
 python check_gpu.py
 ```
-Do not proceed until this prints `CUDA available: True`. If PyTorch can't see
-the GPU, everything runs on CPU and is extremely slow.
+On a GPU machine, do not proceed until this prints `CUDA available: True`:
+otherwise the pipeline falls back to the slower CPU settings.
 
 > Never let a later `pip install` upgrade `torch` — it can silently replace your
 > CUDA build with the CPU build. Re-run `check_gpu.py` if you install anything.
@@ -151,12 +317,14 @@ Pulls both Kaggle datasets into `./data/`.
 ## Step 6 — Run the pipeline
 
 ```bash
-python main.py
+python split_by_year.py      # once
+python main.py --year 2019   # outputs in ./results/year_2019/
+python main.py               # full CSV, outputs in ./results/
 ```
-All output goes to `./results/`.
 
-**Rough timings** (RTX-class GPU, 50k sample): first run 1–2 h (dominated by the
-CSV read), later runs ~20–40 min (DistilBERT + BERTopic). On CPU, add hours.
+**Timings** (RTX 5070 Laptop, 50k sample): ~25 min per run, of which LDA ~15
+min, DistilBERT training ~6 min and BERTopic ~3 min. Data loading: ~2.5 min
+from the CSV, ~6 s from a yearly file, seconds from cache. On CPU, add hours.
 
 ---
 
@@ -222,7 +390,11 @@ consistent with manipulation). Conflating them would badly overstate fraud.
 | `SAMPLE_SIZE` | `50_000` | Reviews analysed, split evenly across genres |
 | `POOL_CAP` | `400_000` | Bounds peak RAM during the CSV read |
 | `MAX_SEQ_LEN` | `256` | Tokens per review; 512 is slower, ~same accuracy |
-| `BATCH_SIZE` | `16` | Lower to 8/4 on CUDA out-of-memory |
+| `PROFILE` | `"auto"` | Memory profile: `full`, `standard`, `low` (or `--profile`) |
+| `DEVICE` | `"auto"` | `cuda`, `mps` or `cpu` (or `--device`) |
+| `BATCH_SIZE` | `16` | Set from GPU memory: 8 × 2 or 4 × 4 accumulation on small GPUs |
+| `CPU_TRAIN_MAX_REVIEWS` | `8_000` | Training cap on CPU-only machines (`CPU_EPOCHS` 1, `CPU_MAX_SEQ_LEN` 128) |
+| `PRETRAINED_MODEL_DIR` | `None` | Reuse a fine-tuned model (or `--model`) |
 | `EPOCHS` | `3` | With early stopping, may finish sooner |
 | `LDA_K_STEP` | `1` | Set `2` to halve LDA sweep time |
 | `HEATMAP_TOP_N_TOPICS` | `15` | Topics shown in the heatmap |
@@ -239,16 +411,21 @@ steam_project/
 ├── cache/                   # cached sampled/preprocessed data (safe to delete)
 ├── results/
 │   ├── figures/  tables/  models/
-├── check_gpu.py             # run FIRST — verifies GPU setup
+├── check_gpu.py             # verifies NVIDIA GPU setup (optional on CPU/Mac)
+├── hardware.py              # detects RAM/GPU, picks memory profile + device
 ├── download_data.py         # pulls datasets from Kaggle API
+├── split_by_year.py         # once: CSV -> yearly Parquet files
 ├── config.py                # all settings in one place
 ├── preprocessing.py         # chunked loading, caching, Stream A/B cleaning
+├── text_cleaning.py         # normalisation, noise flags, head+tail truncation
 ├── sentiment.py             # VADER + DistilBERT (+ positive-class probs)
 ├── topic_modelling.py       # LDA + BERTopic (shared embeddings)
 ├── divergence.py            # sentiment-vs-label divergence analysis
 ├── bot_detection.py         # authenticity screening (provenance + anomaly)
 ├── evaluation.py            # metrics, ROC/PR, all figures
+├── memlog.py                # per-step time and peak RAM
 ├── main.py                  # orchestrates the full pipeline
+├── run_years.py             # runs main.py once per year + summary table
 └── requirements.txt
 ```
 
