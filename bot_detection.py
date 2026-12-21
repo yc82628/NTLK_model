@@ -55,7 +55,14 @@ META_FEATURE_COLS = [
 PROVENANCE_FLAGS = [
     "flag_copypasta", "flag_coordinated_duplicate",
     "flag_free_copy", "flag_near_zero_playtime", "flag_joke_review",
+    "flag_self_promotion",
 ]
+
+# Links to the author's video/stream/Discord, or a curator-page pitch. The
+# review is usually genuine; the flag records an observable promotional motive.
+_PROMO_RE = (r"(?i)(?:youtube\.com|youtu\.be|twitch\.tv|discord\.gg|discord\.com/invite"
+             r"|/curator/|curator page|follow (?:my|our) curator"
+             r"|check out my (?:channel|video|review|curator))")
 
 # Plain-English names used in figures (non-technical readers)
 FEATURE_LABELS = {
@@ -238,6 +245,7 @@ def extract_bot_features(df: pd.DataFrame) -> pd.DataFrame:
 
     df = add_duplicate_features(df)
     df = _add_metadata_features(df)
+    df["flag_self_promotion"] = text.str.contains(_PROMO_RE, regex=True).astype(int)
     return df
 
 
@@ -262,6 +270,7 @@ def summarise_provenance_flags(df: pd.DataFrame) -> pd.DataFrame:
         "flag_free_copy": "Review copy received free",
         "flag_near_zero_playtime": "Long review at near-zero playtime",
         "flag_joke_review": "Voted mostly 'funny' rather than 'helpful'",
+        "flag_self_promotion": "Links to a video, stream, Discord or curator page",
     }
     for f in PROVENANCE_FLAGS:
         n = int(df[f].sum())
@@ -304,7 +313,7 @@ def run_bot_detection(df: pd.DataFrame, contamination: float = 0.05) -> pd.DataF
     X = df[model_features].fillna(0).values
     iso = IsolationForest(
         n_estimators=200, contamination=contamination,
-        random_state=config.RANDOM_STATE, n_jobs=-1,
+        random_state=config.RANDOM_STATE, n_jobs=config.N_JOBS,
     )
     df["anomaly_score"] = iso.fit_predict(X)
     df["is_suspicious"] = (df["anomaly_score"] == -1).astype(int)

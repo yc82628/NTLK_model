@@ -69,9 +69,9 @@ def check_torch_cuda():
         if total_vram < 4:
             print("⚠ WARNING: Less than 4GB VRAM detected.")
             print("  DistilBERT fine-tuning may fail with CUDA out-of-memory errors.")
-            print("  Reduce BATCH_SIZE to 4 or 8 in config.py if you hit OOM errors.")
+            print("  main.py uses batch 4 x 4 accumulation steps automatically.")
         elif total_vram < 6:
-            print("⚠ NOTE: 4-6GB VRAM. Use BATCH_SIZE=8 to be safe.")
+            print("⚠ NOTE: 4-6GB VRAM. main.py uses batch 8 x 2 accumulation steps.")
         else:
             print("✓ VRAM looks sufficient for BATCH_SIZE=16 (the pipeline default).")
         return True
@@ -100,9 +100,10 @@ def main():
         sys.exit(0)
     else:
         print("✗ Some checks failed. Fix the issues above before proceeding.")
-        print("  If you don't have an NVIDIA GPU, the pipeline will still")
-        print("  run on CPU, but DistilBERT fine-tuning will take hours")
-        print("  instead of minutes. Consider Kaggle Notebooks instead.")
+        print("  No NVIDIA GPU? The pipeline still runs: main.py detects the")
+        print("  CPU (or an Apple-silicon GPU) and trains DistilBERT on a capped")
+        print("  subset, or reuses a model trained elsewhere with --model.")
+        print("  Run `python hardware.py` to see the settings it will pick.")
         sys.exit(1)
 
 

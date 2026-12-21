@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Kaggle credentials (never commit)
+kaggle.json
+.env
+
+# Data and caches: download with download_data.py, then run split_by_year.py
+data/
+cache/
+datamove/
+
+# Large outputs: trained models (~0.8 GB per run) and annotated review CSVs
+results/**/models/
+results/**/annotated_reviews.csv
+results_before_v2/
+
+# Run logs
+*.log

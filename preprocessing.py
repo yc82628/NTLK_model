@@ -5,7 +5,7 @@ and per-review metadata carry-through for richer bot detection / legitimacy.
 
 MEMORY NOTE
 -----------
-The reviews CSV (~8 GB / ~48M rows) is streamed in chunks and filtered per
+The reviews CSV (~8 GB / ~21.7M rows) is streamed in chunks and filtered per
 chunk; the working set is capped at config.POOL_CAP rows so peak RAM stays flat.
 
 METADATA NOTE
@@ -21,11 +21,13 @@ import re
 
 import nltk
 import pandas as pd
+import pyarrow.parquet as pq
 from gensim.utils import simple_preprocess
 from nltk.corpus import stopwords
 from nltk.stem import WordNetLemmatizer
 
 import config
+import text_cleaning
 
 # Download NLTK resources once
 for resource in ("stopwords", "wordnet", "omw-1.4"):
@@ -50,6 +52,9 @@ _DESIRED_METADATA = [
     "author.playtime_forever", "playtime_forever",
     "author.playtime_at_review", "playtime_at_review",
     "timestamp_created", "unix_timestamp_created",
+    # used by the noise checks (author-level duplicates, throwaway accounts)
+    "review_id", "author.steamid", "author.num_reviews",
+    "author.num_games_owned", "timestamp_updated",
 ]
 
 
@@ -63,12 +68,20 @@ def _cache_key() -> str:
         config.SAMPLE_SIZE, config.MIN_REVIEW_LEN, config.ENGLISH_ONLY,
         config.RANDOM_STATE, config.POOL_CAP,
     ]
+    if config.YEAR is not None:
+        # only added when set, so the existing full-CSV cache stays valid
+        parts.append(f"year={config.YEAR}")
     raw = "|".join(str(p) for p in parts)
     return hashlib.md5(raw.encode()).hexdigest()[:10]
 
 
 def _cache_path(stage: str) -> str:
-    return os.path.join(config.CACHE_DIR, f"{stage}_{_cache_key()}.pkl")
+    key = _cache_key()
+    if stage == "preprocessed":
+        # cleaning changes must not reuse old cleaned text, but must NOT force
+        # the CSV re-read either — so only this stage gets the version
+        key += f"_v{config.PREPROCESS_VERSION}"
+    return os.path.join(config.CACHE_DIR, f"{stage}_{key}.pkl")
 
 
 def _load_cache(stage: str):
@@ -105,6 +118,52 @@ def _coerce_recommended(s: pd.Series) -> pd.Series:
     ).astype("Int8")
 
 
+def _year_files() -> list:
+    """Parquet files for config.YEAR (English only, or all languages)."""
+    langs = ["english"] if config.ENGLISH_ONLY else ["english", "other"]
+    files = [
+        os.path.join(config.YEARLY_DIR, f"year={config.YEAR}", f"lang={lang}",
+                     "part-000.parquet")
+        for lang in langs
+    ]
+    files = [f for f in files if os.path.exists(f)]
+    if not files:
+        raise FileNotFoundError(
+            f"No yearly data for YEAR={config.YEAR} in {config.YEARLY_DIR}. "
+            f"Run `python split_by_year.py` once, or set YEAR = None."
+        )
+    return files
+
+
+def _source_columns() -> list:
+    if config.YEAR is None:
+        return pd.read_csv(config.REVIEWS_PATH, nrows=0).columns.tolist()
+    return pq.ParquetFile(_year_files()[0]).schema_arrow.names
+
+
+def _iter_review_chunks(usecols: list):
+    """
+    Yield DataFrame chunks of the raw reviews, READ_CHUNK rows at a time,
+    from the yearly Parquet files (config.YEAR set) or the full CSV (None).
+    Either way only `usecols` are read and memory stays bounded.
+    """
+    if config.YEAR is None:
+        yield from pd.read_csv(
+            config.REVIEWS_PATH,
+            usecols=usecols,
+            chunksize=config.READ_CHUNK,
+            engine="c",
+            dtype={"review": "string", "app_name": "string"},
+            on_bad_lines="skip",
+        )
+        return
+    for path in _year_files():
+        pf = pq.ParquetFile(path)
+        cols = [c for c in usecols if c in pf.schema_arrow.names]
+        for batch in pf.iter_batches(batch_size=config.READ_CHUNK, columns=cols):
+            yield batch.to_pandas()
+
+
 def load_merge_and_sample() -> pd.DataFrame:
     """
     Stream the reviews file in chunks, attach genre, filter short/low-signal
@@ -123,7 +182,7 @@ def load_merge_and_sample() -> pd.DataFrame:
     del games
 
     # --- detect which metadata columns actually exist in the CSV header ------
-    header = pd.read_csv(config.REVIEWS_PATH, nrows=0).columns.tolist()
+    header = _source_columns()
     available_meta = [c for c in _DESIRED_METADATA if c in header]
     print(f"[META] Found {len(available_meta)} metadata column(s): "
           f"{available_meta if available_meta else 'none'}")
@@ -134,21 +193,15 @@ def load_merge_and_sample() -> pd.DataFrame:
     usecols = base_cols + available_meta
     keep_cols = ["app_name", "review", "recommended", "genre"] + available_meta
 
-    print(f"Streaming reviews in {config.READ_CHUNK:,}-row chunks "
-          f"(engine=c){' | English only' if config.ENGLISH_ONLY else ''}...")
+    source = (f"yearly Parquet, YEAR={config.YEAR}" if config.YEAR is not None
+              else "full CSV")
+    print(f"Streaming reviews in {config.READ_CHUNK:,}-row chunks from {source}"
+          f"{' | English only' if config.ENGLISH_ONLY else ''}...")
 
     pool, pool_rows = [], 0
     n_raw = n_genre = n_len = 0
 
-    reader = pd.read_csv(
-        config.REVIEWS_PATH,
-        usecols=usecols,
-        chunksize=config.READ_CHUNK,
-        engine="c",
-        dtype={"review": "string", "app_name": "string"},
-        on_bad_lines="skip",
-    )
-    for chunk in reader:
+    for chunk in _iter_review_chunks(usecols):
         n_raw += len(chunk)
         chunk = chunk.dropna(subset=["review", "recommended", "app_name"])
 
@@ -198,10 +251,23 @@ def load_merge_and_sample() -> pd.DataFrame:
             break
 
     if not valid_genres:
-        raise ValueError(
-            "No genre has enough reviews for the requested SAMPLE_SIZE. "
-            "Lower SAMPLE_SIZE or raise POOL_CAP in config.py."
-        )
+        # A small year (e.g. 2011) can't fill SAMPLE_SIZE. Use an equal-per-genre
+        # sample (k genres x the k-th largest count) with AS MANY GENRES as still
+        # gives MIN_SAMPLE_SIZE reviews; maximising the total alone picked one
+        # genre, which makes genre comparisons meaningless.
+        totals = [(k * int(ranked.iloc[k - 1]), k) for k in range(1, len(ranked) + 1)]
+        enough = [(t, k) for t, k in totals if t >= config.MIN_SAMPLE_SIZE]
+        best_total, best_k = max(enough, key=lambda x: x[1]) if enough else max(totals)
+        if best_total < config.MIN_SAMPLE_SIZE:
+            raise ValueError(
+                f"Only {best_total:,} usable reviews (balanced across genres) for "
+                f"{'YEAR=' + str(config.YEAR) if config.YEAR else 'this data'}; "
+                f"need at least MIN_SAMPLE_SIZE={config.MIN_SAMPLE_SIZE:,}."
+            )
+        valid_genres = ranked.index[:best_k].tolist()
+        target_per_genre = int(ranked.iloc[best_k - 1])
+        print(f"[SAMPLE] Not enough reviews for {config.SAMPLE_SIZE:,}; using the "
+              f"largest balanced sample: {best_total:,}")
 
     full = full[full[config.GENRE_COL].isin(valid_genres)]
     samples = [
@@ -223,8 +289,10 @@ def load_merge_and_sample() -> pd.DataFrame:
 
 
 def stream_a(text: str) -> str:
-    """Stream A — LDA/VADER. Lowercase, strip non-alpha, drop stops, lemmatise."""
-    text = text.lower()
+    """Stream A — LDA. Normalise, lowercase, strip non-alpha, drop stops, lemmatise."""
+    # normalising first stops BBCode tag names ("h1", "list"), ASCII art and
+    # unticked template options from becoming LDA vocabulary
+    text = text_cleaning.normalize_review(text).lower()
     text = re.sub(r"[^a-zA-Z\s]", " ", text)
     tokens = simple_preprocess(text, deacc=True)
     tokens = [
@@ -236,21 +304,41 @@ def stream_a(text: str) -> str:
 
 
 def stream_b(text: str) -> str:
-    """Stream B — DistilBERT/BERTopic. Minimal cleaning; keep case/punctuation."""
-    text = re.sub(r"https?://\S+|www\.\S+", "", text)
-    text = re.sub(r"[^a-zA-Z0-9\s\.\,\!\?\-\']", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    """Stream B — DistilBERT/BERTopic/VADER. Normalise only; keep case/punctuation,
+    ratings ("8/10"), emoticons and negations. See text_cleaning.py."""
+    return text_cleaning.clean_for_transformer(text)
 
 
 def preprocess(df: pd.DataFrame) -> pd.DataFrame:
-    """Apply both preprocessing streams to the dataframe (cached)."""
+    """Apply both preprocessing streams and flag noise (cached)."""
     cached = _load_cache("preprocessed")
     if cached is not None:
         return cached
 
-    print("Running Stream A (LDA/VADER)...")
+    print("Running Stream A (LDA)...")
     df["clean_text"] = df[config.TEXT_COL].apply(stream_a)
-    print("Running Stream B (DistilBERT/BERTopic)...")
+    print("Running Stream B (DistilBERT/BERTopic/VADER)...")
     df["bert_text"] = df[config.TEXT_COL].apply(stream_b)
+
+    df["noise_reason"] = [
+        text_cleaning.noise_reason(raw, clean)
+        for raw, clean in zip(df[config.TEXT_COL], df["bert_text"])
+    ]
+    if config.NOISE_DROP_DUPLICATE_COPIES:
+        # The same text posted again (copypasta, memes, reposts) adds no new
+        # information and can land in both train and test. Keep the first
+        # copy; flag later ones. The authenticity screen still sees all of them.
+        norm = (df["bert_text"].str.lower()
+                .str.replace(r"[^a-z0-9 ]", "", regex=True)
+                .str.replace(r"\s+", " ", regex=True).str.strip())
+        is_copy = norm.duplicated(keep="first") & (df["noise_reason"] == "")
+        df.loc[is_copy, "noise_reason"] = "duplicate_copy"
+    df["is_noise"] = (df["noise_reason"] != "").astype("int8")
+    n_noise = int(df["is_noise"].sum())
+    print(f"[NOISE] {n_noise:,} reviews ({n_noise / len(df) * 100:.2f}%) have no "
+          f"reliable text sentiment — kept, but excluded from training/metrics:")
+    for reason, n in df.loc[df["is_noise"] == 1, "noise_reason"].value_counts().items():
+        print(f"   {reason}: {n:,}")
+
     _save_cache(df, "preprocessed")
     return df

@@ -1,0 +1,3 @@
+model,roc_auc,average_precision
+VADER (compound score),0.6992574257425742,0.9209258603917481
+DistilBERT (P of recommended),0.9705681282413956,0.9965077289033972

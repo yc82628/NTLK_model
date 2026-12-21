@@ -31,6 +31,15 @@ def compute_divergence(df: pd.DataFrame) -> pd.DataFrame:
         & (df["distilbert_confidence"] >= config.DIVERGENCE_CONFIDENCE_THRESHOLD)
     ).astype(int)
 
+    # Noise-flagged reviews (ASCII art, spam, non-English) have no text
+    # sentiment, so "sentiment disagreed with the thumb" is meaningless for
+    # them. Blank them out (NaN) so every mean/rate below skips them.
+    if config.EXCLUDE_NOISE_FROM_TRAINING and "is_noise" in df.columns:
+        div_cols = ["vader_divergence", "distilbert_divergence",
+                    "distilbert_divergence_confident"]
+        df[div_cols] = df[div_cols].astype(float)
+        df.loc[df["is_noise"] == 1, div_cols] = float("nan")
+
     return df
 
 
@@ -41,7 +50,7 @@ def divergence_by_genre(df: pd.DataFrame) -> pd.DataFrame:
         distilbert_div_rate=("distilbert_divergence", "mean"),
         distilbert_div_confident=("distilbert_divergence_confident", "mean"),
         neutral_rate=("vader_neutral", "mean"),
-        n_reviews=(config.TEXT_COL, "count"),
+        n_reviews=("distilbert_divergence", "count"),   # excludes noise rows
     ).reset_index()
     return table
 
